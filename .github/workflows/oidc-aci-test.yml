@@ -1,0 +1,68 @@
+# Test: the klt identity, created and granted by gdt-azure CI, can run
+# container instances in rg-klt through GitHub OIDC, and nowhere else.
+name: OIDC ACI test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write # request the GitHub OIDC token
+  contents: read
+
+env:
+  AZURE_RESOURCE_GROUP: rg-klt
+  AZURE_LOCATION: switzerlandnorth
+  CONTAINER_NAME: oidc-test-${{ github.run_id }}
+
+jobs:
+  run-container:
+    runs-on: ubuntu-latest
+    environment: azure # puts ":environment:azure" into the token subject
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create container instance in rg-klt
+        run: |
+          az container create \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$CONTAINER_NAME" \
+            --image mcr.microsoft.com/azuredocs/aci-helloworld \
+            --os-type Linux --cpu 1 --memory 1 \
+            --restart-policy Never \
+            --location "$AZURE_LOCATION" \
+            --command-line "echo hello from klt via OIDC" \
+            -o none
+
+      - name: Wait, show logs and exit code
+        run: |
+          for i in $(seq 1 30); do
+            STATE=$(az container show -g "$AZURE_RESOURCE_GROUP" -n "$CONTAINER_NAME" --query "instanceView.state" -o tsv)
+            echo "state: $STATE"
+            case "$STATE" in Succeeded|Failed|Terminated) break ;; esac
+            sleep 5
+          done
+          az container logs -g "$AZURE_RESOURCE_GROUP" -n "$CONTAINER_NAME"
+          EXIT_CODE=$(az container show -g "$AZURE_RESOURCE_GROUP" -n "$CONTAINER_NAME" --query "containers[0].instanceView.currentState.exitCode" -o tsv)
+          echo "exit code: $EXIT_CODE"
+          test "$EXIT_CODE" = "0"
+
+      - name: Delete container instance
+        if: always()
+        run: az container delete -g "$AZURE_RESOURCE_GROUP" -n "$CONTAINER_NAME" --yes -o none
+
+      - name: Cannot create containers outside rg-klt
+        run: |
+          if az container create -g rg-identity-ci -n "$CONTAINER_NAME" \
+               --image mcr.microsoft.com/azuredocs/aci-helloworld --os-type Linux \
+               --cpu 1 --memory 1 --restart-policy Never --location "$AZURE_LOCATION" \
+               --command-line "echo should not run" -o none 2>/dev/null; then
+            echo "::error::The klt identity could create a container outside rg-klt"
+            az container delete -g rg-identity-ci -n "$CONTAINER_NAME" --yes -o none || true
+            exit 1
+          fi
+          echo "Refused as expected"
